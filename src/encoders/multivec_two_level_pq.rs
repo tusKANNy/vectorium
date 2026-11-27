@@ -56,12 +56,36 @@ const KSUB: usize = 256;
 const COARSE_ID_BYTES: usize = 4;
 /// Bytes used to store a per-token residual norm when `with_norms = true` (f16 little-endian).
 const NORM_BYTES: usize = 2;
+/// Written after `with_norms` by encoders that carry `id_bytes`. Readers that find another value
+/// at this position have an encoder serialized before `id_bytes` existed (4-byte ids).
+pub const COMPACT_LAYOUT_MAGIC: usize = 0x5441_4348_4259_5445; // "TACHBYTE"
+
+/// Coarse id of token `t` from a block of `W`-byte little-endian ids.
+/// SAFETY: `p` points to an id block of at least `t + 1` ids, followed by at least one more byte
+/// when `W == 3` (the PQ codes always follow the ids, `M >= 4`).
+#[inline(always)]
+unsafe fn load_id<const W: usize>(p: *const u8, t: usize) -> usize {
+    unsafe {
+        let q = p.add(t * W);
+        match W {
+            2 => u16::from_le_bytes([*q, *q.add(1)]) as usize,
+            3 => (u32::from_le(std::ptr::read_unaligned(q as *const u32)) & 0x00FF_FFFF) as usize,
+            _ => u32::from_le(std::ptr::read_unaligned(q as *const u32)) as usize,
+        }
+    }
+}
+
+/// Smallest id width (2, 3 or 4 bytes) that can address `n_coarse` centroids.
+pub fn id_bytes_for(n_coarse: usize) -> usize {
+    if n_coarse <= 1 << 16 { 2 } else if n_coarse <= 1 << 24 { 3 } else { 4 }
+}
 
 /// Two-level Product Quantizer for multivector (late-interaction) data.
 ///
 /// Combines coarse IVF-style quantization with product quantization on residuals.
-/// Each encoded token occupies `M + 4` bytes: 4 bytes for the coarse centroid id
-/// followed by `M` bytes of PQ codes for the residual.
+/// Each encoded token occupies `id_bytes + M` bytes (plus 2 with norms): its coarse centroid id
+/// in `id_bytes` = 2, 3 or 4 bytes (4 by default, see [`Self::set_id_bytes`]) followed by `M`
+/// bytes of PQ codes for the residual.
 ///
 /// # Type Parameters
 /// - `M`: number of PQ subspaces; must divide `token_dim` and be divisible by 4.
@@ -91,8 +115,8 @@ pub struct MultiVecTwoLevelProductQuantizer<const M: usize, In> {
     /// Whether each encoded token carries a residual norm in its payload.
     ///
     /// When `true`, `push_encoded` normalises the residual to unit length before PQ encoding
-    /// and appends the original norm as a 4-byte f32 in a third block:
-    /// `[coarse_ids: 4·n][pq_codes: M·n][norms: 4·n]`
+    /// and appends the original norm as a 2-byte f16 in a third block:
+    /// `[coarse_ids: id_bytes·n][pq_codes: M·n][norms: 2·n]`
     /// so `output_dim = COARSE_ID_BYTES + M + NORM_BYTES`.
     ///
     /// Indexes and datasets are entirely unaware of this field — they just see byte vectors
@@ -100,6 +124,10 @@ pub struct MultiVecTwoLevelProductQuantizer<const M: usize, In> {
     /// and applies them during MaxSim scoring without any external storage.
     #[serde(default)]
     with_norms: bool,
+    /// Always [`COMPACT_LAYOUT_MAGIC`]; marks the fields below in serialized encoders.
+    layout_magic: usize,
+    /// Bytes per coarse id in the first payload block: 2, 3 or 4 (see [`id_bytes_for`]).
+    id_bytes: usize,
     _phantom: PhantomData<In>,
 }
 
@@ -163,6 +191,8 @@ impl<const M: usize, In> MultiVecTwoLevelProductQuantizer<M, In> {
             coarse_centroids,
             pq_centroids: pq_centroids.into_boxed_slice(),
             with_norms,
+            layout_magic: COMPACT_LAYOUT_MAGIC,
+            id_bytes: COARSE_ID_BYTES,
             _phantom: PhantomData,
         }
     }
@@ -287,6 +317,8 @@ impl<const M: usize, In> MultiVecTwoLevelProductQuantizer<M, In> {
             coarse_centroids,
             pq_centroids: pq_centroids.into_boxed_slice(),
             with_norms: false, // training always produces a no-norm encoder; set via from_pretrained
+            layout_magic: COMPACT_LAYOUT_MAGIC,
+            id_bytes: COARSE_ID_BYTES,
             _phantom: PhantomData,
         }
     }
@@ -461,8 +493,41 @@ impl<const M: usize, In> MultiVecTwoLevelProductQuantizer<M, In> {
             coarse_centroids,
             pq_centroids: pq_centroids.into_boxed_slice(),
             with_norms: normalize,
+            layout_magic: COMPACT_LAYOUT_MAGIC,
+            id_bytes: COARSE_ID_BYTES,
             _phantom: PhantomData,
         }
+    }
+
+    /// Bytes per coarse id in the encoded payload.
+    #[inline]
+    pub fn id_bytes(&self) -> usize {
+        self.id_bytes
+    }
+
+    /// Bytes per stored residual norm: 0 (no norms) or 2 (f16).
+    #[inline]
+    fn norm_bytes(&self) -> usize {
+        if self.with_norms { NORM_BYTES } else { 0 }
+    }
+
+    /// Set the coarse-id width (2, 3 or 4 bytes). Call it before encoding, with
+    /// [`id_bytes_for`]`(ncoarse)`, to store ids in the fewest bytes, or when loading an index
+    /// whose width is stored outside the encoder. Encoders start at 4 bytes.
+    pub fn set_id_bytes(&mut self, id_bytes: usize) {
+        assert!(matches!(id_bytes, 2 | 3 | 4), "id_bytes must be 2, 3 or 4");
+        self.id_bytes = id_bytes;
+    }
+
+    /// Coarse id of token `t` of an encoded document.
+    #[inline(always)]
+    fn token_id(&self, doc: &[u8], t: usize) -> usize {
+        let b = t * self.id_bytes;
+        let mut v = 0usize;
+        for i in 0..self.id_bytes {
+            v |= (doc[b + i] as usize) << (8 * i);
+        }
+        v
     }
 
     /// Number of coarse centroids.
@@ -496,25 +561,19 @@ impl<const M: usize, In> MultiVecTwoLevelProductQuantizer<M, In> {
     /// and applied: the PQ residual decodes to a unit-norm vector, scaled back by the norm.
     ///
     /// Blocked layout:
-    ///   without norms: `[coarse_ids: 4·n][pq_codes: M·n]`
-    ///   with norms:    `[coarse_ids: 4·n][pq_codes: M·n][norms: 4·n]`
+    ///   without norms: `[coarse_ids: id_bytes·n][pq_codes: M·n]`
+    ///   with norms:    `[coarse_ids: id_bytes·n][pq_codes: M·n][norms: 2·n]`
     fn decode_multivec(&self, encoded: DenseMultiVectorView<'_, u8>) -> DenseMultiVectorOwned<f32> {
         let n_tokens = encoded.num_vecs();
         let all_bytes = encoded.values();
-        let codes_offset = COARSE_ID_BYTES * n_tokens;
-        let norms_offset = (COARSE_ID_BYTES + M) * n_tokens;
+        let codes_offset = self.id_bytes * n_tokens;
+        let norms_offset = (self.id_bytes + M) * n_tokens;
 
         let mut values = Vec::with_capacity(n_tokens * self.token_dim);
         let mut decoded = vec![0f32; self.token_dim];
 
         for t in 0..n_tokens {
-            let byte_offset = t * COARSE_ID_BYTES;
-            let coarse_id = u32::from_le_bytes([
-                all_bytes[byte_offset],
-                all_bytes[byte_offset + 1],
-                all_bytes[byte_offset + 2],
-                all_bytes[byte_offset + 3],
-            ]) as VectorId;
+            let coarse_id = self.token_id(all_bytes, t) as VectorId;
 
             let centroid = self.coarse_centroids.get(coarse_id);
             decoded.copy_from_slice(centroid.values());
@@ -608,7 +667,8 @@ impl<const M: usize, In> MultiVecTwoLevelProductQuantizer<M, In> {
         }
 
         for &id in precomputed_ids {
-            output.extend(id.to_le_bytes());
+            debug_assert!(self.id_bytes == 4 || (id as usize) < 1 << (8 * self.id_bytes));
+            output.extend(id.to_le_bytes().into_iter().take(self.id_bytes));
         }
         output.extend(pq_codes);
         if self.with_norms {
@@ -721,6 +781,9 @@ impl<const M: usize> MultiVecTwoLevelPQScratchpad<M> {
 /// `compute_distance` calls, eliminating per-call heap allocations in the hot path.
 pub struct MultiVecTwoLevelPQQueryEvaluator<'e, const M: usize, In> {
     encoder: &'e MultiVecTwoLevelProductQuantizer<M, In>,
+    /// Coarse centroids to score with, as f16 `[ncoarse × token_dim]`, when they are kept outside
+    /// the encoder (see [`MultiVecTwoLevelProductQuantizer::query_evaluator_with_centroids`]).
+    external_centroids: Option<&'e [f16]>,
     query_flat_t: Vec<f32>,
     distance_table: Vec<f32>,
     /// Reusable buffers for centroid extraction, GEMM, and norm decoding.
@@ -733,6 +796,21 @@ pub struct MultiVecTwoLevelPQQueryEvaluator<'e, const M: usize, In> {
     pub centroid_gemm_us: Cell<f64>,
 }
 
+/// `sum_q max_t cs[t * q_token + q]` over a row-major `[doc_n × q_token]` matrix.
+#[inline]
+fn max_reduce_sum(cs: &[f32], doc_n: usize, q_token: usize, max_scores: &mut [f32]) -> f32 {
+    let max_scores = &mut max_scores[..q_token];
+    max_scores.fill(f32::NEG_INFINITY);
+    for row in cs[..doc_n * q_token].chunks_exact(q_token) {
+        for (m, &v) in max_scores.iter_mut().zip(row) {
+            if v > *m {
+                *m = v;
+            }
+        }
+    }
+    max_scores.iter().sum()
+}
+
 impl<'e, const M: usize, In> MultiVecTwoLevelPQQueryEvaluator<'e, M, In>
 where
     In: ValueType,
@@ -740,14 +818,22 @@ where
     fn new(
         encoder: &'e MultiVecTwoLevelProductQuantizer<M, In>,
         query: DenseMultiVectorView<'_, f32>,
+        external_centroids: Option<&'e [f16]>,
     ) -> Self {
-        let q_token = query.num_vecs();
+        let q_real = query.num_vecs();
+        // Pad to the next query length with an unrolled MaxSim kernel (see `compute_distance`).
+        // Padded query tokens are all-zero: their centroid and PQ-table scores are exactly 0.0,
+        // so each contributes max = 0.0 to MaxSim and the score is unchanged.
+        let q_token = [8, 16, 32, 64, 128, 256, 512]
+            .into_iter()
+            .find(|&q| q >= q_real)
+            .unwrap_or(q_real);
         let token_dim = encoder.token_dim;
         let dsub = encoder.dsub;
         let query_vals = query.values();
 
         let mut query_flat_t = vec![0f32; token_dim * q_token];
-        for qi in 0..q_token {
+        for qi in 0..q_real {
             for d in 0..token_dim {
                 query_flat_t[d * q_token + qi] = query_vals[qi * token_dim + d];
             }
@@ -787,6 +873,7 @@ where
                 q_token,
             )),
             encoder,
+            external_centroids,
             query_flat_t,
             distance_table,
             centroid_time_us: Cell::new(0.0),
@@ -796,30 +883,19 @@ where
             centroid_gemm_us: Cell::new(0.0),
         }
     }
-}
 
-impl<'e, 'v, const M: usize, In> QueryEvaluator<DenseMultiVectorView<'v, u8>>
-    for MultiVecTwoLevelPQQueryEvaluator<'e, M, In>
-where
-    In: ValueType,
-{
-    type Distance = DotProduct;
-
-    /// Compute MaxSim between the stored query and a two-level PQ-encoded document multivector.
-    ///
-    /// Uses an internal scratchpad (created with the evaluator) to avoid per-call heap
-    /// allocations.  If the encoder has `with_norms = true`, per-token norms are read
-    /// directly from the encoded payload's third block.
+    /// Phase 1 of scoring: gather each doc token's coarse centroid and compute the
+    /// centroid scores `[doc_n × q_token]` = centroids × query^T, row-major, into `dst`
+    /// (`sp.centroid_scores` when `None`).
     #[inline(always)]
-    fn compute_distance(&self, vector: DenseMultiVectorView<'v, u8>) -> DotProduct {
-        let mut sp = self.scratchpad.borrow_mut();
-
-        let doc_n = vector.num_vecs();
+    fn centroid_phase(
+        &self,
+        sp: &mut MultiVecTwoLevelPQScratchpad<M>,
+        doc_bytes: &[u8],
+        doc_n: usize,
+        dst: Option<&mut [f32]>,
+    ) {
         let token_dim = self.encoder.token_dim;
-        let doc_bytes = vector.values();
-        let codes_offset = COARSE_ID_BYTES * doc_n;
-        let norms_offset = (COARSE_ID_BYTES + M) * doc_n;
-
         // Phase 1a — ensure capacity (no zeroing; buffers are completely overwritten below)
         let alloc_start = Instant::now();
         sp.ensure_capacity(doc_n);
@@ -831,23 +907,40 @@ where
         // SAFETY: blocked layout guarantees the first COARSE_ID_BYTES*doc_n bytes are coarse IDs.
         //         centroid_cols is completely overwritten before any read.
         let extract_start = Instant::now();
-        unsafe {
-            let doc_ptr = doc_bytes.as_ptr();
-            let centroids_ptr = self.encoder.coarse_centroids.values().as_ptr();
-            let dest_ptr = sp.centroid_cols.as_mut_ptr();
-            for t in 0..doc_n {
-                let bo = t * COARSE_ID_BYTES;
-                let c0 = *doc_ptr.add(bo) as u32;
-                let c1 = *doc_ptr.add(bo + 1) as u32;
-                let c2 = *doc_ptr.add(bo + 2) as u32;
-                let c3 = *doc_ptr.add(bo + 3) as u32;
-                let coarse_id = (c0 | (c1 << 8) | (c2 << 16) | (c3 << 24)) as usize;
-                std::ptr::copy_nonoverlapping(
-                    centroids_ptr.add(coarse_id * token_dim),
-                    dest_ptr.add(t * token_dim),
-                    token_dim,
-                );
-            }
+        macro_rules! gather {
+            ($w:literal) => {{
+                if let Some(ext) = self.external_centroids {
+                    use half::slice::HalfFloatSliceExt;
+                    // ensure_capacity set the length to doc_n * token_dim; every element is written below.
+                    let cols = &mut sp.centroid_cols;
+                    assert!(doc_bytes.len() >= doc_n * $w + 1 || doc_n == 0);
+                    let p = doc_bytes.as_ptr();
+                    for t in 0..doc_n {
+                        let coarse_id = unsafe { load_id::<$w>(p, t) };
+                        ext[coarse_id * token_dim..(coarse_id + 1) * token_dim]
+                            .convert_to_f32_slice(&mut cols[t * token_dim..(t + 1) * token_dim]);
+                    }
+                } else {
+                    unsafe {
+                        let doc_ptr = doc_bytes.as_ptr();
+                        let centroids_ptr = self.encoder.coarse_centroids.values().as_ptr();
+                        let dest_ptr = sp.centroid_cols.as_mut_ptr();
+                        for t in 0..doc_n {
+                            let coarse_id = load_id::<$w>(doc_ptr, t);
+                            std::ptr::copy_nonoverlapping(
+                                centroids_ptr.add(coarse_id * token_dim),
+                                dest_ptr.add(t * token_dim),
+                                token_dim,
+                            );
+                        }
+                    }
+                }
+            }};
+        }
+        match self.encoder.id_bytes {
+            2 => gather!(2),
+            3 => gather!(3),
+            _ => gather!(4),
         }
         let extract_elapsed = extract_start.elapsed().as_secs_f64() * 1_000_000.0;
         self.centroid_extract_us
@@ -870,8 +963,15 @@ where
                 sp.q_token as isize,
                 1,
             );
+            let c_ptr = match dst {
+                Some(d) => {
+                    assert!(d.len() >= doc_n * sp.q_token, "dst too small for centroid scores");
+                    d.as_mut_ptr()
+                }
+                None => sp.centroid_scores.as_mut_ptr(),
+            };
             let mut c = mat::from_raw_parts_mut::<f32>(
-                sp.centroid_scores.as_mut_ptr(),
+                c_ptr,
                 doc_n,
                 sp.q_token,
                 sp.q_token as isize,
@@ -884,7 +984,24 @@ where
             .set(self.centroid_gemm_us.get() + gemm_elapsed);
         self.centroid_time_us
             .set(self.centroid_time_us.get() + alloc_elapsed + extract_elapsed + gemm_elapsed);
+    }
 
+    /// Phase 2 of scoring: MaxSim with PQ residuals (and optional embedded norms), on top of
+    /// the centroid scores in `centroid_scores` (`sp.centroid_scores` when `None`).
+    #[inline(always)]
+    fn residual_phase(
+        &self,
+        sp: &mut MultiVecTwoLevelPQScratchpad<M>,
+        doc_bytes: &[u8],
+        doc_n: usize,
+        centroid_scores: Option<&[f32]>,
+    ) -> f32 {
+        let codes_offset = self.encoder.id_bytes * doc_n;
+        let norms_offset = (self.encoder.id_bytes + M) * doc_n;
+        if centroid_scores.is_some() {
+            // compute_distance sized the buffers in phase 1; here phase 1 ran on another call.
+            sp.ensure_capacity(doc_n);
+        }
         // Phase 2 — MaxSim with PQ residuals (and optional embedded norms)
         let phase2_start = Instant::now();
 
@@ -910,7 +1027,10 @@ where
 
         // Dispatch to the const-generic fast path for common Q values (full SIMD unrolling),
         // fall back to the runtime version for anything else.
-        let cs = &sp.centroid_scores[..doc_n * q_token];
+        let cs = match centroid_scores {
+            Some(c) => &c[..doc_n * q_token],
+            None => &sp.centroid_scores[..doc_n * q_token],
+        };
         let dt = &self.distance_table;
         let codes = &doc_bytes[codes_offset..norms_offset];
         let score = unsafe {
@@ -978,7 +1098,106 @@ where
         };
         self.residual_time_us
             .set(self.residual_time_us.get() + phase2_start.elapsed().as_secs_f64() * 1_000_000.0);
+        score
+    }
+
+    /// Centroid-only MaxSim: `sum_q max_t <centroid(t), q>`, ignoring the PQ residuals.
+    /// Same phase 1 as `compute_distance`; padded query tokens contribute exactly 0.
+    pub fn centroid_only_distance(&self, vector: DenseMultiVectorView<'_, u8>) -> f32 {
+        let mut sp = self.scratchpad.borrow_mut();
+        let sp = &mut *sp;
+        let doc_n = vector.num_vecs();
+        self.centroid_phase(sp, vector.values(), doc_n, None);
+        let q_token = sp.q_token;
+        max_reduce_sum(&sp.centroid_scores[..doc_n * q_token], doc_n, q_token, &mut sp.max_scores)
+    }
+
+    /// Number of query columns of the centroid-score matrices (the query length padded to
+    /// the next unrolled kernel size). A document with `n` tokens needs `n * q_token()` floats.
+    #[inline]
+    pub fn q_token(&self) -> usize {
+        self.scratchpad.borrow().q_token
+    }
+
+    /// Phase 1 only: write the document's centroid scores `[doc_n × q_token]` into
+    /// `out[..doc_n * q_token()]` and return its centroid-only MaxSim. Pass the same matrix to
+    /// [`Self::distance_with_centroid_scores`] to finish scoring without recomputing it.
+    pub fn centroid_scores_into(&self, vector: DenseMultiVectorView<'_, u8>, out: &mut [f32]) -> f32 {
+        let mut sp = self.scratchpad.borrow_mut();
+        let doc_n = vector.num_vecs();
+        let q_token = sp.q_token;
+        self.centroid_phase(&mut sp, vector.values(), doc_n, Some(&mut *out));
+        max_reduce_sum(&out[..doc_n * q_token], doc_n, q_token, &mut sp.max_scores)
+    }
+
+    /// Phase 2 only: full MaxSim (centroid + PQ residual) given the centroid scores computed
+    /// by [`Self::centroid_scores_into`] for the same document. Equal to `compute_distance`.
+    pub fn distance_with_centroid_scores(
+        &self,
+        vector: DenseMultiVectorView<'_, u8>,
+        centroid_scores: &[f32],
+    ) -> f32 {
+        let mut sp = self.scratchpad.borrow_mut();
+        self.residual_phase(&mut sp, vector.values(), vector.num_vecs(), Some(centroid_scores))
+    }
+}
+
+impl<'e, 'v, const M: usize, In> QueryEvaluator<DenseMultiVectorView<'v, u8>>
+    for MultiVecTwoLevelPQQueryEvaluator<'e, M, In>
+where
+    In: ValueType,
+{
+    type Distance = DotProduct;
+
+    /// Compute MaxSim between the stored query and a two-level PQ-encoded document multivector.
+    ///
+    /// Uses an internal scratchpad (created with the evaluator) to avoid per-call heap
+    /// allocations.  If the encoder has `with_norms = true`, per-token norms are read
+    /// directly from the encoded payload's third block.
+    #[inline(always)]
+    fn compute_distance(&self, vector: DenseMultiVectorView<'v, u8>) -> DotProduct {
+        let mut sp = self.scratchpad.borrow_mut();
+
+        let doc_n = vector.num_vecs();
+        let doc_bytes = vector.values();
+
+        // Phase 1 — centroid scores [doc_n × q_token] into the scratchpad
+        self.centroid_phase(&mut sp, doc_bytes, doc_n, None);
+
+        // Phase 2 — MaxSim with PQ residuals (and optional embedded norms)
+        let score = self.residual_phase(&mut sp, doc_bytes, doc_n, None);
         DotProduct::from(score)
+    }
+}
+
+impl<const M: usize, In> MultiVecTwoLevelProductQuantizer<M, In>
+where
+    In: ValueType + Float,
+{
+    /// Query evaluator that reads the coarse centroids from `centroids` (f16,
+    /// `[ncoarse × token_dim]`, same ids as the encoded coarse ids) instead of the encoder's own
+    /// copy. Lets an index keep a single f16 copy of the centroids (e.g. the one its coarse
+    /// search uses) and drop the encoder's with [`Self::drop_coarse_centroids`].
+    #[inline]
+    pub fn query_evaluator_with_centroids<'e>(
+        &'e self,
+        query: DenseMultiVectorView<'_, f32>,
+        centroids: &'e [f16],
+    ) -> MultiVecTwoLevelPQQueryEvaluator<'e, M, In> {
+        assert_eq!(query.dim(), self.token_dim, "Query dim must match token_dim");
+        assert_eq!(centroids.len() % self.token_dim, 0, "centroids must be [n × token_dim]");
+        MultiVecTwoLevelPQQueryEvaluator::new(self, query, Some(centroids))
+    }
+
+    /// Drop the encoder's coarse centroids. Afterwards only
+    /// [`Self::query_evaluator_with_centroids`] can score; encoding, decoding and
+    /// `query_evaluator` need the centroids and must not be called.
+    pub fn drop_coarse_centroids(&mut self) {
+        self.coarse_centroids = PlainDenseDataset::<f32, SquaredEuclideanDistance>::from_raw(
+            Vec::new().into_boxed_slice(),
+            0,
+            PlainDenseQuantizer::<f32, SquaredEuclideanDistance>::new(self.token_dim),
+        );
     }
 }
 
@@ -1011,13 +1230,13 @@ where
             query.dim(),
             self.token_dim
         );
-        MultiVecTwoLevelPQQueryEvaluator::new(self, query)
+        MultiVecTwoLevelPQQueryEvaluator::new(self, query, None)
     }
 
     #[inline]
     fn vector_evaluator<'e, 'v>(&'e self, vector: Self::EncodedVector<'v>) -> Self::Evaluator<'e> {
         let decoded = self.decode_multivec(vector);
-        MultiVecTwoLevelPQQueryEvaluator::new(self, decoded.as_view())
+        MultiVecTwoLevelPQQueryEvaluator::new(self, decoded.as_view(), None)
     }
 
     #[inline]
@@ -1027,7 +1246,7 @@ where
 
     #[inline]
     fn output_dim(&self) -> usize {
-        COARSE_ID_BYTES + M + if self.with_norms { NORM_BYTES } else { 0 }
+        self.id_bytes + M + self.norm_bytes()
     }
 }
 
@@ -1106,9 +1325,9 @@ where
             }
         }
 
-        // Blocked layout: [coarse_ids: 4·n][pq_codes: M·n][norms: 4·n (if with_norms)]
+        // Blocked layout: [coarse_ids: id_bytes·n][pq_codes: M·n][norms: 2·n (if with_norms)]
         for &id in &coarse_ids {
-            output.extend(id.to_le_bytes());
+            output.extend(id.to_le_bytes().into_iter().take(self.id_bytes));
         }
         output.extend(pq_codes);
         if self.with_norms {
@@ -1413,5 +1632,86 @@ mod tests {
             }
             // Coarse id bytes can be any u8
         }
+    }
+    #[test]
+    fn narrow_ids_score_like_four_byte_ids() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+        const M: usize = 4;
+        let token_dim = 8;
+        let training = make_training_set(token_dim, 512);
+        let wide = MultiVecTwoLevelProductQuantizer::<M, f32>::train(&training, 4);
+        let mut rng = StdRng::seed_from_u64(11);
+        let query_vals: Vec<f32> = (0..5 * token_dim).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let query = DenseMultiVectorView::new(&query_vals, token_dim);
+        let doc_vals: Vec<f32> = (0..7 * token_dim).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let doc = DenseMultiVectorView::new(&doc_vals, token_dim);
+        let mut wide_enc = Vec::new();
+        wide.push_encoded(doc, &mut wide_enc);
+        let expected = wide.query_evaluator(query, &()).compute_distance(DenseMultiVectorView::new(&wide_enc, wide.output_dim()));
+        for w in [2, 3] {
+            let mut narrow = wide.clone();
+            narrow.set_id_bytes(w);
+            assert_eq!(narrow.output_dim(), w + M);
+            let mut enc = Vec::new();
+            narrow.push_encoded(doc, &mut enc);
+            assert_eq!(enc.len(), 7 * (w + M));
+            let view = DenseMultiVectorView::new(&enc, narrow.output_dim());
+            let got = narrow.query_evaluator(query, &()).compute_distance(view);
+            assert_eq!(got.distance().to_bits(), expected.distance().to_bits());
+            let decoded = narrow.decode_vector(view);
+            let decoded_wide = wide.decode_vector(DenseMultiVectorView::new(&wide_enc, wide.output_dim()));
+            assert_eq!(decoded.values(), decoded_wide.values());
+        }
+    }
+
+    #[test]
+    fn split_scoring_matches_compute_distance() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+        const M: usize = 4;
+        let token_dim = 8;
+        let training = make_training_set(token_dim, 512);
+        let encoder = MultiVecTwoLevelProductQuantizer::<M, f32>::train(&training, 4);
+        let mut rng = StdRng::seed_from_u64(7);
+        let q_real = 5; // padded to 8 query columns
+        let query_vals: Vec<f32> = (0..q_real * token_dim).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let query = DenseMultiVectorView::new(&query_vals, token_dim);
+        let doc_n = 7;
+        let doc_vals: Vec<f32> = (0..doc_n * token_dim).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let mut encoded = Vec::new();
+        encoder.push_encoded(DenseMultiVectorView::new(&doc_vals, token_dim), &mut encoded);
+        let enc = || DenseMultiVectorView::new(&encoded, COARSE_ID_BYTES + M);
+
+        let f16_centroids: Vec<f16> =
+            encoder.coarse_centroids.values().iter().map(|&x| f16::from_f32(x)).collect();
+        let own = encoder.query_evaluator(query, &());
+        let ext = encoder.query_evaluator_with_centroids(query, &f16_centroids);
+        for ev in [&own, &ext] {
+            let full = ev.compute_distance(enc()).distance();
+            assert_eq!(ev.q_token(), 8);
+            let mut cs = vec![f32::NAN; doc_n * ev.q_token() + 3]; // extra tail is never read
+            let c_only = ev.centroid_scores_into(enc(), &mut cs);
+            let split = ev.distance_with_centroid_scores(enc(), &cs);
+            assert_eq!(split.to_bits(), full.to_bits());
+            assert_eq!(c_only.to_bits(), ev.centroid_only_distance(enc()).to_bits());
+        }
+
+        // Centroid-only score vs a direct sum_q max_t <centroid(t), q> with the encoder's centroids.
+        let mut brute = 0f32;
+        for qi in 0..q_real {
+            let q = &query_vals[qi * token_dim..(qi + 1) * token_dim];
+            let mut best = f32::NEG_INFINITY;
+            for t in 0..doc_n {
+                let b = t * COARSE_ID_BYTES;
+                let id = u32::from_le_bytes(encoded[b..b + 4].try_into().unwrap());
+                let c = encoder.coarse_centroids.get(id as VectorId);
+                let dot: f32 = c.values().iter().zip(q).map(|(a, b)| a * b).sum();
+                best = best.max(dot);
+            }
+            brute += best;
+        }
+        let c_only = own.centroid_only_distance(enc());
+        assert!((c_only - brute).abs() < 1e-4, "{c_only} vs {brute}");
     }
 }

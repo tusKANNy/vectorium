@@ -7,7 +7,7 @@ use crate::core::distances::Distance;
 use crate::core::index::Index;
 use crate::core::vector::{SparseVectorOwned, SparseVectorView};
 use crate::core::vector_encoder::{
-    QueryEvaluator, SparseDataEncoder, SparseVectorEncoder, VectorEncoder,
+    SparseDataEncoder, SparseVectorEncoder, VectorEncoder,
 };
 use crate::{ComponentType, VectorId};
 use rand::Rng;
@@ -298,7 +298,16 @@ where
         .collect()
 }
 
+/// Vectors per call to [`VectorEncoder::nearest_many`] in [`flat_assignments_of`]. Large enough
+/// for the matrix-product kernels to amortize converting the centroids; small enough to keep
+/// every thread busy.
+const FLAT_ASSIGN_CHUNK: usize = 1024;
+
 /// Flat assignment of the vectors `ids` (all of them when `None`), in `ids` order.
+///
+/// Chunks of vectors are scored against all centroids through the centroid encoder's
+/// [`VectorEncoder::nearest_many`], in parallel over chunks: encoders with a block kernel (plain
+/// dense) use it, every other encoder falls back to one evaluator per vector.
 fn flat_assignments_of<D, C>(dataset: &D, ids: Option<&[u32]>, centroids: &C) -> Vec<(f32, usize)>
 where
     D: MeanDataset + Sync,
@@ -308,22 +317,28 @@ where
     for<'a> &'a D::Vector: Into<<C::Encoder as VectorEncoder>::QueryVector<'a>>,
 {
     assert!(!centroids.is_empty(), "no centroids to assign to");
-    assign_each(dataset, ids, |query| {
-        let evaluator = centroids.encoder().query_evaluator(query.into(), &());
-        let best = centroids
-            .iter()
-            .enumerate()
-            .map(|(ci, centroid)| (evaluator.compute_distance(centroid), ci))
-            .reduce(|best, next| {
-                if next.0.is_better_than(&best.0) {
-                    next
-                } else {
-                    best
+    let targets: Vec<_> = centroids.iter().collect();
+    let encoder = centroids.encoder();
+    let n = ids.map_or(dataset.len(), <[u32]>::len);
+    let mut out = vec![(0.0f32, 0usize); n];
+    out.par_chunks_mut(FLAT_ASSIGN_CHUNK)
+        .enumerate()
+        .for_each_init(Vec::<D::Vector>::new, |buffers, (c, chunk)| {
+            let start = c * FLAT_ASSIGN_CHUNK;
+            for i in 0..chunk.len() {
+                let id = ids.map_or((start + i) as u32, |ids| ids[start + i]);
+                match buffers.get_mut(i) {
+                    Some(buffer) => dataset.vector_into(id, buffer),
+                    None => buffers.push(dataset.vector(id)),
                 }
-            })
-            .unwrap();
-        (best.0.distance(), best.1)
-    })
+            }
+            let queries: Vec<_> = buffers[..chunk.len()].iter().map(Into::into).collect();
+            let nearest = encoder.nearest_many(&queries, &targets, &());
+            for (slot, (d, j)) in chunk.iter_mut().zip(nearest) {
+                *slot = (d.distance(), j);
+            }
+        });
+    out
 }
 
 impl KMeans {

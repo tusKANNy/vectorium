@@ -110,7 +110,7 @@ pub use encoders::multivec_scalar::{
 };
 #[cfg(feature = "multivec")]
 pub use encoders::multivec_two_level_pq::{
-    MultiVecTwoLevelPQQueryEvaluator, MultiVecTwoLevelProductQuantizer,
+    id_bytes_for, MultiVecTwoLevelPQQueryEvaluator, MultiVecTwoLevelProductQuantizer, COMPACT_LAYOUT_MAGIC,
 };
 pub use encoders::pq::ProductQuantizer;
 pub use encoders::sparse_scalar::{

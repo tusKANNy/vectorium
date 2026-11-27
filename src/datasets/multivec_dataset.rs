@@ -89,6 +89,11 @@ where
         self.offsets.as_ref()
     }
 
+    /// Mutable access to the encoder (e.g. to drop data it no longer needs after encoding).
+    pub fn encoder_mut(&mut self) -> &mut E {
+        &mut self.encoder
+    }
+
     /// Parallel iterator over documents as [`DenseMultiVectorView`]s.
     pub fn par_iter(&self) -> impl ParallelIterator<Item = E::EncodedVector<'_>> + '_
     where

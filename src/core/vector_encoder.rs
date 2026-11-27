@@ -4,6 +4,7 @@ pub use crate::core::vector::{
     DenseVectorOwned, DenseVectorView, PackedVectorOwned, PackedVectorView, SparseVectorOwned,
     SparseVectorView, VectorView,
 };
+use crate::core::distances::Distance;
 use crate::{ComponentType, SpaceUsage, ValueType};
 
 /// A query evaluator computes distances between a query and vectors.
@@ -37,13 +38,15 @@ pub trait QueryEvaluator<V: VectorView> {
 /// `Clone` lets bulk operations such as [`crate::Dataset::permute`] carry the encoder over to
 /// the dataset they build.
 pub trait VectorEncoder: Send + Sync + SpaceUsage + Clone {
-    type Distance: Copy + Ord;
+    type Distance: Distance;
 
     type InputVector<'a>: VectorView;
 
-    type QueryVector<'q>: VectorView;
+    /// Views are `Copy` (every view in this crate is) so that batch methods such as
+    /// [`nearest_many`](Self::nearest_many) can pass them by value.
+    type QueryVector<'q>: VectorView + Copy;
 
-    type EncodedVector<'a>: VectorView;
+    type EncodedVector<'a>: VectorView + Copy + Send + Sync;
 
     /// Evaluator created from a query.
     ///
@@ -100,6 +103,82 @@ pub trait VectorEncoder: Send + Sync + SpaceUsage + Clone {
     ) -> Self::Distance {
         self.vector_evaluator(v1).compute_distance(v2)
     }
+
+    /// Distances from every query to every target, row-major: entry `i * targets.len() + j`
+    /// is the distance between `queries[i]` and `targets[j]`.
+    ///
+    /// The default builds one evaluator per query and calls
+    /// [`compute_distance`](QueryEvaluator::compute_distance) on each target. Encoders that can
+    /// score a block of queries against a block of targets at once (e.g. as a matrix product)
+    /// override it. Runs on the calling thread: callers own the parallelism.
+    fn compute_distances_many(
+        &self,
+        queries: &[Self::QueryVector<'_>],
+        targets: &[Self::EncodedVector<'_>],
+        params: &Self::QueryParams,
+    ) -> Vec<Self::Distance>
+    {
+        compute_distances_many_naive(self, queries, targets, params)
+    }
+
+    /// For every query, its nearest target: `(distance, index into targets)`. Of tied targets,
+    /// the first wins.
+    ///
+    /// Same contract as [`compute_distances_many`](Self::compute_distances_many), without
+    /// materializing the full distance matrix. The default is one evaluator per query and a
+    /// scan of `targets`. Panics if `targets` is empty.
+    fn nearest_many(
+        &self,
+        queries: &[Self::QueryVector<'_>],
+        targets: &[Self::EncodedVector<'_>],
+        params: &Self::QueryParams,
+    ) -> Vec<(Self::Distance, usize)>
+    {
+        nearest_many_naive(self, queries, targets, params)
+    }
+}
+
+/// The default of [`VectorEncoder::compute_distances_many`], also the fallback of overrides
+/// that only pay off on large enough blocks.
+pub fn compute_distances_many_naive<E: VectorEncoder + ?Sized>(
+    encoder: &E,
+    queries: &[E::QueryVector<'_>],
+    targets: &[E::EncodedVector<'_>],
+    params: &E::QueryParams,
+) -> Vec<E::Distance>
+{
+    let mut out = Vec::with_capacity(queries.len() * targets.len());
+    for &query in queries {
+        let evaluator = encoder.query_evaluator(query, params);
+        out.extend(targets.iter().map(|&t| evaluator.compute_distance(t)));
+    }
+    out
+}
+
+/// The default of [`VectorEncoder::nearest_many`], also the fallback of overrides that only pay
+/// off on large enough blocks.
+pub fn nearest_many_naive<E: VectorEncoder + ?Sized>(
+    encoder: &E,
+    queries: &[E::QueryVector<'_>],
+    targets: &[E::EncodedVector<'_>],
+    params: &E::QueryParams,
+) -> Vec<(E::Distance, usize)>
+{
+    assert!(!targets.is_empty(), "nearest_many: no targets");
+    queries
+        .iter()
+        .map(|&query| {
+            let evaluator = encoder.query_evaluator(query, params);
+            let mut best = (evaluator.compute_distance(targets[0]), 0);
+            for (j, &t) in targets.iter().enumerate().skip(1) {
+                let d = evaluator.compute_distance(t);
+                if d.is_better_than(&best.0) {
+                    best = (d, j);
+                }
+            }
+            best
+        })
+        .collect()
 }
 
 /// An encoder whose stored codes do not depend on its metric, so the same codes can also be
