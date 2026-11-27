@@ -599,7 +599,7 @@ Product quantizers take a `KMeans` too, with either solver: `ProductQuantizer::t
 
 1. Silvio Martinico, Franco Maria Nardini, Cosimo Rulli, Rossano Venturini. "*Modular and Efficient Approximate Nearest Neighbors Search with Vectorium and kANNolo*". Elsevier Information Systems (submitted).
 
-Vectorium (submitted to *Information Systems*)
+Vectorium (submitted to *Information Systems*).
 ```bibtex
 @misc{martinico2026modularefficientapproximatenearest,
       title={Modular and Efficient Approximate Nearest Neighbors Search with Vectorium and kANNolo},
@@ -612,7 +612,7 @@ Vectorium (submitted to *Information Systems*)
 }
 ```
 
-e-means solver by META
+e-means solver by META.
 ```bibtex
 @misc{bessa2026emeans,
   title  = {{e-means}: outperforming {k-means} (in one-tenth the epochs)},
