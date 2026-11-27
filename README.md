@@ -1,10 +1,14 @@
-<h1>
+<h1 align="center">Vectorium</h1>
+<p align="center">
     <img height="72" align="center" alt="" src="https://silviom97.github.io/assets/img/logos/vectorium.webp" />
-    &nbsp;&nbsp;&nbsp;Vectorium
-</h1>
+</p>
 
 <p align="center">
     <a href="https://arxiv.org/abs/2611.03927"><img src="https://badgen.net/static/arXiv/2611.03927/red" /></a>
+</p>
+
+<p align="center">
+    <a href="LICENSE.md"><img src="https://badgen.net/static/license/MIT/blue" /></a>
 </p>
 
 Vectorium is the data layer for vector search in Rust: it stores, compresses and scores dense, sparse and
