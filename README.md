@@ -1,6 +1,6 @@
 <h1 align="center">Vectorium</h1>
 <p align="center">
-    <img height="72" align="center" alt="" src="https://silviom97.github.io/assets/img/logos/vectorium.webp" />
+    <img height="200" align="center" alt="" src="https://silviom97.github.io/assets/img/logos/vectorium.webp" />
 </p>
 
 <p align="center">
