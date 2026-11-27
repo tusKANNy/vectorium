@@ -597,6 +597,8 @@ Product quantizers take a `KMeans` too, with either solver: `ProductQuantizer::t
 
 ## Bibliography
 
+1. Silvio Martinico, Franco Maria Nardini, Cosimo Rulli, Rossano Venturini. "*Modular and Efficient Approximate Nearest Neighbors Search with Vectorium and kANNolo*". Elsevier Information Systems (submitted).
+
 Vectorium (submitted to *Information Systems*)
 ```bibtex
 @misc{martinico2026modularefficientapproximatenearest,
