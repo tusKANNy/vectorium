@@ -595,10 +595,9 @@ Product quantizers take a `KMeans` too, with either solver: `ProductQuantizer::t
 - **Range-based access:** `range_from_id`/`get_with_range` and `prefetch_with_range` are meant for index implementations that keep
   storage ranges around (especially for sparse/packed datasets) and want predictable, low-overhead access.
 
-## Citation
+## Bibliography
 
-If you use Vectorium in your work, please cite our paper (submitted to *Information Systems*):
-
+Vectorium (submitted to *Information Systems*)
 ```bibtex
 @misc{martinico2026modularefficientapproximatenearest,
       title={Modular and Efficient Approximate Nearest Neighbors Search with Vectorium and kANNolo},
@@ -611,8 +610,7 @@ If you use Vectorium in your work, please cite our paper (submitted to *Informat
 }
 ```
 
-If you use the e-means solver, please also cite the e-means paper:
-
+e-means solver by META
 ```bibtex
 @misc{bessa2026emeans,
   title  = {{e-means}: outperforming {k-means} (in one-tenth the epochs)},
@@ -624,9 +622,11 @@ If you use the e-means solver, please also cite the e-means paper:
 }
 ```
 
-## License
+## Citation License
+The source code in this repository is subject to the following citation license: **By downloading and using this software, you agree to cite the papers listed in the Bibliography section above in any kind of material you produce where it was used to conduct a search or experimentation, whether it be a research paper, dissertation, article, poster, presentation, or documentation. By using this software, you have agreed to the citation license**.
 
-MIT. See `LICENSE-MIT`.
+## License
+MIT.
 
 `src/clustering/emeans.rs` is a port of the e-means implementation in
 [faiss `contrib/e_means`](https://github.com/facebookresearch/faiss/tree/main/contrib/e_means),
