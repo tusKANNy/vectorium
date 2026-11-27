@@ -626,7 +626,8 @@ e-means solver by META
 The source code in this repository is subject to the following citation license: **By downloading and using this software, you agree to cite the papers listed in the Bibliography section above in any kind of material you produce where it was used to conduct a search or experimentation, whether it be a research paper, dissertation, article, poster, presentation, or documentation. By using this software, you have agreed to the citation license**.
 
 ## License
-MIT.
+
+This software is released under the **MIT License** (see [LICENSE](LICENSE)).
 
 `src/clustering/emeans.rs` is a port of the e-means implementation in
 [faiss `contrib/e_means`](https://github.com/facebookresearch/faiss/tree/main/contrib/e_means),
