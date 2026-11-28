@@ -11,8 +11,6 @@
     <a href="https://github.com/TusKANNy/vectorium/stargazers"><img src="https://badgen.net/github/stars/TusKANNy/vectorium" /></a>
     <a href="LICENSE"><img src="https://badgen.net/static/license/MIT/blue" /></a>
 </p>
-    <a href="LICENSE.md"><img src="https://badgen.net/static/license/MIT/blue" /></a>
-</p>
 
 Vectorium is the data layer for vector search in Rust: it stores, compresses and scores dense, sparse and
 multivector (ColBERT-style, optional feature) embeddings behind one dataset/encoder interface. An index
