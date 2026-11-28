@@ -8,8 +8,6 @@
 </p>
 
 <p align="center">
-    <a href="https://pepy.tech/projects/vectorium"><img src="https://static.pepy.tech/badge/vectorium" /></a>
-    <a href="https://pepy.tech/projects/vectorium"><img src="https://static.pepy.tech/badge/vectorium/month" /></a>
     <a href="https://github.com/TusKANNy/vectorium/stargazers"><img src="https://badgen.net/github/stars/TusKANNy/vectorium" /></a>
     <a href="LICENSE"><img src="https://badgen.net/static/license/MIT/blue" /></a>
 </p>
