@@ -8,7 +8,6 @@
 </p>
 
 <p align="center">
-    <a href="https://pypi.org/project/vectorium/"><img src="https://badgen.net/pypi/v/vectorium" /></a>
     <a href="https://pepy.tech/projects/vectorium"><img src="https://static.pepy.tech/badge/vectorium" /></a>
     <a href="https://pepy.tech/projects/vectorium"><img src="https://static.pepy.tech/badge/vectorium/month" /></a>
     <a href="https://github.com/TusKANNy/vectorium/stargazers"><img src="https://badgen.net/github/stars/TusKANNy/vectorium" /></a>
